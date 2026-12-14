@@ -39,6 +39,11 @@ if(BUILD_TESTING)
   target_include_directories(test_no_breakaway_pid PRIVATE include)
   target_compile_features(test_no_breakaway_pid PRIVATE cxx_std_17)
   add_test(NAME test_no_breakaway_pid COMMAND test_no_breakaway_pid)
+
+  add_executable(test_wheel_continuous tests/test_wheel_continuous.cpp)
+  target_include_directories(test_wheel_continuous PRIVATE include)
+  target_compile_features(test_wheel_continuous PRIVATE cxx_std_17)
+  add_test(NAME test_wheel_continuous COMMAND test_wheel_continuous)
 endif()
 
 ament_package()
