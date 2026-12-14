@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include "zlac8015d_hardware/mimo_control.hpp"
+#include "zlac8015d_hardware/wheel_continuous.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -128,6 +129,13 @@ private:
   // Optional control-mode comparison: MIMO-PID from start through zero-speed
   // stopping. Reuses the no-BREAKAWAY current and overspeed protection.
   bool experimental_pid_no_breakaway_{false};
+  // Independent wheel ADRC/PID closed loop, including zero reference.
+  bool experimental_wheel_continuous_{false};
+  bool experimental_wheel_pid_{false};
+  wheel::Ladrc independent_ladrc_left_{};
+  wheel::Ladrc independent_ladrc_right_{};
+  wheel::Pid independent_pid_left_{};
+  wheel::Pid independent_pid_right_{};
   double no_breakaway_current_limit_a_{8.0};
   // Latches until hardware controller reactivation (not cleared by cmd_vel=0).
   bool no_breakaway_overspeed_latched_{false};
