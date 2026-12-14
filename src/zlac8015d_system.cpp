@@ -121,6 +121,8 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
     experimental_no_breakaway_ = false;
     experimental_actual_current_ = false;
     experimental_pid_no_breakaway_ = false;
+    experimental_wheel_continuous_ = false;
+    experimental_wheel_pid_ = false;
     std::string mode =
       get_string_parameter(info_, "control_mode", "velocity");
     // Allows selection at ros2 launch without modifying the bringup URDF.
@@ -134,6 +136,16 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
       control_mode_ = ControlMode::LADRC_TORQUE;
     } else if (mode == "pid_torque") {
       control_mode_ = ControlMode::PID_TORQUE;
+    } else if (mode == "wheel_ladrc_continuous_actual_current") {
+      control_mode_ = ControlMode::LADRC_TORQUE;
+      experimental_no_breakaway_ = true;
+      experimental_wheel_continuous_ = true;
+      experimental_actual_current_ = true;
+    } else if (mode == "wheel_pid_continuous") {
+      control_mode_ = ControlMode::PID_TORQUE;
+      experimental_no_breakaway_ = true;
+      experimental_wheel_continuous_ = true;
+      experimental_wheel_pid_ = true;
     } else if (mode == "mimo_ladrc_torque") {
       control_mode_ = ControlMode::MIMO_LADRC_TORQUE;
     } else if (mode == "mimo_ladrc_no_breakaway") {
@@ -158,7 +170,8 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
         "control_mode must be 'velocity', 'ladrc_torque', 'pid_torque', "
         "'mimo_ladrc_torque', 'mimo_ladrc_no_breakaway', "
         "'mimo_ladrc_no_breakaway_actual_current', 'mimo_pid_torque', "
-        "or 'mimo_pid_no_breakaway'");
+        "'mimo_pid_no_breakaway', 'wheel_ladrc_continuous_actual_current', "
+        "or 'wheel_pid_continuous'");
     }
     pid_kp_ = get_double_parameter(info_, "pid_kp", 0.7);
     pid_ki_ = get_double_parameter(info_, "pid_ki", 0.5);
@@ -309,6 +322,10 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
     left_ladrc_.b0, right_ladrc_.b0);
   mimo_ladrc_.reset();
   mimo_pid_.reset();
+  independent_ladrc_left_.reset();
+  independent_ladrc_right_.reset();
+  independent_pid_left_.reset();
+  independent_pid_right_.reset();
   mimo_was_ready_ = false;
   raw_position_left_ = 0;
   raw_position_right_ = 0;
@@ -330,6 +347,9 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
   RCLCPP_INFO(
     rclcpp::get_logger("Zlac8015dSystemHardware"),
     "Configured mode=%s, CAN=%s, node=%u, wc=%.3f, wo=%.3f, Imax=%.3f A",
+    experimental_wheel_continuous_ ?
+      (experimental_wheel_pid_ ? "wheel_pid_continuous" :
+        "wheel_ladrc_continuous_actual_current") :
     experimental_actual_current_ ? "mimo_ladrc_no_breakaway_actual_current" :
     experimental_pid_no_breakaway_ ? "mimo_pid_no_breakaway" :
     experimental_no_breakaway_ ? "mimo_ladrc_no_breakaway" :
@@ -342,7 +362,8 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
     static_cast<unsigned>(node_id_),
     controller_bandwidth_, observer_bandwidth_, current_limit_a_);
 
-  if (experimental_no_breakaway_ && !experimental_pid_no_breakaway_) {
+  if (experimental_no_breakaway_ && !experimental_pid_no_breakaway_ &&
+      !experimental_wheel_continuous_) {
     RCLCPP_WARN(
       rclcpp::get_logger("Zlac8015dSystemHardware"),
       "MIMO_LADRC_NO_BREAKAWAY_EXP_20261115_R5 active. "
@@ -362,6 +383,23 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
     }
   }
 
+  if (experimental_wheel_continuous_) {
+    RCLCPP_WARN(
+      rclcpp::get_logger("Zlac8015dSystemHardware"),
+      "WHEEL_INDEPENDENT_CONTINUOUS_PID_LADRC_20261214_R1 active: "
+      "controller=%s, closed loop from standstill through zero reference; "
+      "no BREAKAWAY/stop ramp/stop feedforward/ZERO HOLD; "
+      "b0L=%.3f b0R=%.3f wc=%.3f wo=%.3f; "
+      "PID Kp=%.4f Ki=%.4f Kd=%.4f tau=%.4f s; "
+      "feedback timeout=%.1f ms, Imax=%.2f A, dI/dt=%.2f A/s, "
+      "wheel overspeed threshold=2.0 m/s latched.",
+      experimental_wheel_pid_ ? "wheel PID" : "wheel LADRC(TPDO1 measured current)",
+      left_ladrc_.b0, right_ladrc_.b0,
+      controller_bandwidth_, observer_bandwidth_,
+      pid_kp_, pid_ki_, pid_kd_, pid_derivative_filter_tau_s_,
+      feedback_timeout_s_ * 1000.0, no_breakaway_current_limit_a_,
+      current_rate_limit_a_per_s_);
+  }
   if (experimental_pid_no_breakaway_) {
     RCLCPP_WARN(
       rclcpp::get_logger("Zlac8015dSystemHardware"),
@@ -475,6 +513,10 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_activate(
   right_ladrc_.direction_sign = 0;
   left_pid_ = PidState{};
   right_pid_ = PidState{};
+  independent_ladrc_left_.reset();
+  independent_ladrc_right_.reset();
+  independent_pid_left_.reset();
+  independent_pid_right_.reset();
   sync_track_count_ = 0;
   mimo_ladrc_.reset();
   mimo_pid_.reset();
@@ -716,7 +758,7 @@ hardware_interface::return_type Zlac8015dSystemHardware::read(
         no_breakaway_overspeed_latched_ = true;
         RCLCPP_ERROR(
           rclcpp::get_logger("Zlac8015dSystemHardware"),
-          "MIMO_WHEEL_OVERSPEED_STOP: measured L=%.3f R=%.3f rad/s, "
+          "WHEEL_OVERSPEED_STOP: measured L=%.3f R=%.3f rad/s, "
           "wheel radius=%.3f m, threshold=2.0 m/s "
           "(31.25 rad/s at radius=0.064 m). "
           "Both wheel currents forced to zero until controller restart.",
@@ -827,6 +869,10 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
 
       if (!csv_initialized) {
         const char * log_path =
+          experimental_wheel_continuous_ && experimental_wheel_pid_ ?
+            "/tmp/pid_wheel_continuous_200hz.csv" :
+          experimental_wheel_continuous_ ?
+            "/tmp/ladrc_wheel_continuous_actual_current_200hz.csv" :
           experimental_pid_no_breakaway_ ?
             "/tmp/mimo_pid_no_breakaway_200hz.csv" :
           control_mode_ == ControlMode::MIMO_PID_TORQUE ?
@@ -986,7 +1032,8 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
   // TPDO1 measured current is the LADRC-ESO input, and is monitored for
   // the PID comparison as well so the shutdown conditions remain equal.
   // Reuse feedback_timeout_s_ (30 ms in the URDF).
-  if (experimental_actual_current_ || experimental_pid_no_breakaway_) {
+  if (experimental_actual_current_ || experimental_pid_no_breakaway_ ||
+      experimental_wheel_continuous_) {
     if (!current_feedback_received_) {
       send_zero_command();
       return hardware_interface::return_type::OK;
@@ -1059,7 +1106,8 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
   // passes unchanged to LADRC/PID (no stop ramp or ZERO HOLD).
   // Other legacy modes retain their original stopping sequence.
   if (zero_velocity_command &&
-      !(experimental_actual_current_ || experimental_pid_no_breakaway_)) {
+      !(experimental_actual_current_ || experimental_pid_no_breakaway_ ||
+        experimental_wheel_continuous_)) {
 
     // ========================================================
     // ZERO HOLD
@@ -1207,8 +1255,8 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
       (std::abs(control_ref_l) > 1.0e-6 ||
        std::abs(control_ref_r) > 1.0e-6);
 
-    if (!(experimental_actual_current_ || experimental_pid_no_breakaway_) &&
-        !active_reference)
+    if (!(experimental_actual_current_ || experimental_pid_no_breakaway_ ||
+          experimental_wheel_continuous_) && !active_reference)
     {
       // Legacy normal stop / zero hold. Overspeed lockout handled above.
       left_ladrc_.tracking = false;
@@ -1256,6 +1304,63 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
       log_ladrc_runtime(left_a, right_a);
       return hardware_interface::return_type::OK;
     };
+
+    if (experimental_wheel_continuous_) {
+      // Independent controllers; no body-coordinate MIMO or wheel-synchronization.
+      // Neither wheel resets its observer or integral at zero reference.
+      double raw_l = 0.0;
+      double raw_r = 0.0;
+      if (experimental_wheel_pid_) {
+        raw_l = independent_pid_left_.step(
+          control_ref_l, hw_velocities_[0], dt, pid_kp_, pid_ki_, pid_kd_,
+          pid_derivative_filter_tau_s_, no_breakaway_current_limit_a_,
+          last_velocity_feedback_time_);
+        raw_r = independent_pid_right_.step(
+          control_ref_r, hw_velocities_[1], dt, pid_kp_, pid_ki_, pid_kd_,
+          pid_derivative_filter_tau_s_, no_breakaway_current_limit_a_,
+          last_velocity_feedback_time_);
+        left_ladrc_.z1 = hw_velocities_[0];
+        right_ladrc_.z1 = hw_velocities_[1];
+        left_ladrc_.z2 = 0.0;
+        right_ladrc_.z2 = 0.0;
+        // Mirror PID diagnostics to the existing CSV columns.
+        left_pid_.integral_current = pid_ki_ * independent_pid_left_.integral_error;
+        right_pid_.integral_current = pid_ki_ * independent_pid_right_.integral_error;
+        left_pid_.filtered_velocity_derivative =
+          independent_pid_left_.filtered_derivative;
+        right_pid_.filtered_velocity_derivative =
+          independent_pid_right_.filtered_derivative;
+      } else {
+        raw_l = independent_ladrc_left_.step(
+          control_ref_l, hw_velocities_[0], hw_efforts_[0], dt,
+          left_ladrc_.b0, controller_bandwidth_, observer_bandwidth_);
+        raw_r = independent_ladrc_right_.step(
+          control_ref_r, hw_velocities_[1], hw_efforts_[1], dt,
+          right_ladrc_.b0, controller_bandwidth_, observer_bandwidth_);
+        left_ladrc_.z1 = independent_ladrc_left_.z1;
+        right_ladrc_.z1 = independent_ladrc_right_.z1;
+        left_ladrc_.z2 = independent_ladrc_left_.z2;
+        right_ladrc_.z2 = independent_ladrc_right_.z2;
+      }
+      if (!std::isfinite(raw_l) || !std::isfinite(raw_r)) {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("Zlac8015dSystemHardware"),
+          "Non-finite independent wheel LADRC/PID current; commanding 0 A.");
+        send_zero_command();
+        return hardware_interface::return_type::ERROR;
+      }
+      const double imax = no_breakaway_current_limit_a_;
+      const double di = current_rate_limit_a_per_s_ * dt;
+      double cmd_l = clamp(clamp(raw_l, -imax, imax),
+        current_l_measured - di, current_l_measured + di);
+      double cmd_r = clamp(clamp(raw_r, -imax, imax),
+        current_r_measured - di, current_r_measured + di);
+      cmd_l = clamp(cmd_l, -imax, imax);
+      cmd_r = clamp(cmd_r, -imax, imax);
+      left_ladrc_.tracking = true;
+      right_ladrc_.tracking = true;
+      return send_experimental(cmd_l, cmd_r);
+    }
 
     if (!mimo_was_ready_) {
       // Initialize once, then retain PID/ESO states through zero reference,
