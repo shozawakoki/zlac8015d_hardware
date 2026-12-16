@@ -7,6 +7,7 @@
 
 using zlac8015d_hardware::wheel::Ladrc;
 using zlac8015d_hardware::wheel::Pid;
+using zlac8015d_hardware::wheel::limit_current;
 
 int main()
 {
@@ -19,6 +20,19 @@ int main()
   constexpr double kd = 0.015;
   constexpr double tau = 0.01;
   constexpr double imax = 8.0;
+
+  {
+    // Default behavior: retain symmetric 20 A/s rate and amplitude limits.
+    assert(std::abs(limit_current(6.875, 0.0, imax, 20.0, dt, false) - 0.1) < 1e-12);
+    assert(std::abs(limit_current(-6.875, 0.0, imax, 20.0, dt, false) + 0.1) < 1e-12);
+    assert(std::abs(limit_current(-8.0, 8.0, imax, 20.0, dt, false) - 7.9) < 1e-12);
+    // Opt-in bypass: same amplitude bounds, no software slew restriction.
+    assert(limit_current(6.875, 0.0, imax, 20.0, dt, true) == 6.875);
+    assert(limit_current(100.0, 0.0, imax, 20.0, dt, true) == imax);
+    assert(limit_current(-100.0, 0.0, imax, 20.0, dt, true) == -imax);
+    assert(limit_current(0.0, 8.0, imax, 20.0, dt, true) == 0.0);
+    assert(limit_current(-8.0, 8.0, imax, 20.0, dt, true) == -imax);
+  }
 
   {
     Ladrc left;
@@ -47,7 +61,8 @@ int main()
     Pid right;
     using Clock = std::chrono::steady_clock;
     auto t = Clock::time_point{} + std::chrono::milliseconds(100);
-    const double a = left.step(10.0, 0.0, dt, kp, ki, kd, tau, imax, t);
+    // Use a nonsaturating initial P term to test integral accumulation.
+    const double a = left.step(7.8125, 0.0, dt, kp, ki, kd, tau, imax, t);
     const double b = right.step(0.0, 0.0, dt, kp, ki, kd, tau, imax, t);
     assert(std::isfinite(a) && a > 0.0);
     assert(std::abs(b) < 1.0e-12);

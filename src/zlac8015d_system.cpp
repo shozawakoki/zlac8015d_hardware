@@ -123,6 +123,7 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
     experimental_pid_no_breakaway_ = false;
     experimental_wheel_continuous_ = false;
     experimental_wheel_pid_ = false;
+    experimental_wheel_no_current_slew_ = false;
     std::string mode =
       get_string_parameter(info_, "control_mode", "velocity");
     // Allows selection at ros2 launch without modifying the bringup URDF.
@@ -172,6 +173,19 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
         "'mimo_ladrc_no_breakaway_actual_current', 'mimo_pid_torque', "
         "'mimo_pid_no_breakaway', 'wheel_ladrc_continuous_actual_current', "
         "or 'wheel_pid_continuous'");
+    }
+    // Explicit opt-in, read once at configuration; all other modes keep slew limiting.
+    if (const char * bypass = std::getenv("ZLAC_WHEEL_NO_CURRENT_SLEW")) {
+      const std::string value(bypass);
+      if (value == "1") {
+        if (!experimental_wheel_continuous_) {
+          throw std::runtime_error(
+            "ZLAC_WHEEL_NO_CURRENT_SLEW=1 requires an independent wheel continuous mode");
+        }
+        experimental_wheel_no_current_slew_ = true;
+      } else if (!value.empty() && value != "0") {
+        throw std::runtime_error("ZLAC_WHEEL_NO_CURRENT_SLEW must be 0 or 1");
+      }
     }
     pid_kp_ = get_double_parameter(info_, "pid_kp", 0.7);
     pid_ki_ = get_double_parameter(info_, "pid_ki", 0.5);
@@ -391,7 +405,7 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
       "no BREAKAWAY/stop ramp/stop feedforward/ZERO HOLD; "
       "b0L=%.3f b0R=%.3f wc=%.3f wo=%.3f; "
       "PID Kp=%.4f Ki=%.4f Kd=%.4f tau=%.4f s; "
-      "feedback timeout=%.1f ms, Imax=%.2f A, dI/dt=%.2f A/s, "
+      "feedback timeout=%.1f ms, Imax=%.2f A, configured dI/dt=%.2f A/s, "
       "wheel overspeed threshold=2.0 m/s latched.",
       experimental_wheel_pid_ ? "wheel PID" : "wheel LADRC(TPDO1 measured current)",
       left_ladrc_.b0, right_ladrc_.b0,
@@ -399,6 +413,11 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
       pid_kp_, pid_ki_, pid_kd_, pid_derivative_filter_tau_s_,
       feedback_timeout_s_ * 1000.0, no_breakaway_current_limit_a_,
       current_rate_limit_a_per_s_);
+    RCLCPP_WARN(
+      rclcpp::get_logger("Zlac8015dSystemHardware"),
+      "WHEEL_CURRENT_SLEW_EXPERIMENT_20261216_R1: software current slew=%s; "
+      "amplitude limit, overspeed latch, and feedback watchdog unchanged.",
+      experimental_wheel_no_current_slew_ ? "DISABLED" : "ENABLED");
   }
   if (experimental_pid_no_breakaway_) {
     RCLCPP_WARN(
@@ -920,6 +939,9 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
           if (experimental_actual_current_) {
             csv_log << ",eso_input_current_left_A,eso_input_current_right_A";
           }
+          if (experimental_wheel_continuous_) {
+            csv_log << ",wheel_current_slew_enabled";
+          }
           csv_log << '\n';
 
           csv_log << std::setprecision(10);
@@ -987,6 +1009,9 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
         }
         if (experimental_actual_current_) {
           csv_log << "," << hw_efforts_[0] << "," << hw_efforts_[1];
+        }
+        if (experimental_wheel_continuous_) {
+          csv_log << "," << static_cast<int>(!experimental_wheel_no_current_slew_);
         }
         csv_log << '\n';
 
@@ -1350,13 +1375,12 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
         return hardware_interface::return_type::ERROR;
       }
       const double imax = no_breakaway_current_limit_a_;
-      const double di = current_rate_limit_a_per_s_ * dt;
-      double cmd_l = clamp(clamp(raw_l, -imax, imax),
-        current_l_measured - di, current_l_measured + di);
-      double cmd_r = clamp(clamp(raw_r, -imax, imax),
-        current_r_measured - di, current_r_measured + di);
-      cmd_l = clamp(cmd_l, -imax, imax);
-      cmd_r = clamp(cmd_r, -imax, imax);
+      const double cmd_l = wheel::limit_current(
+        raw_l, current_l_measured, imax, current_rate_limit_a_per_s_, dt,
+        experimental_wheel_no_current_slew_);
+      const double cmd_r = wheel::limit_current(
+        raw_r, current_r_measured, imax, current_rate_limit_a_per_s_, dt,
+        experimental_wheel_no_current_slew_);
       left_ladrc_.tracking = true;
       right_ladrc_.tracking = true;
       return send_experimental(cmd_l, cmd_r);

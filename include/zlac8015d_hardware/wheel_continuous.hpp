@@ -16,6 +16,20 @@ namespace zlac8015d_hardware
 namespace wheel
 {
 
+// Shared output constraint for both independent wheel controllers.
+// The experimental bypass omits only the software slew limiter.
+inline double limit_current(
+  const double raw, const double previous, const double imax,
+  const double slew_rate, const double dt, const bool bypass_slew)
+{
+  const double bounded = std::clamp(raw, -imax, imax);
+  if (bypass_slew) {
+    return bounded;
+  }
+  const double di = slew_rate * dt;
+  return std::clamp(std::clamp(bounded, previous - di, previous + di), -imax, imax);
+}
+
 struct Ladrc
 {
   double z1{0.0};  // Estimated wheel angular velocity [rad/s].
