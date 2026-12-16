@@ -133,6 +133,7 @@ private:
   bool experimental_wheel_continuous_{false};
   bool experimental_wheel_pid_{false};
   bool experimental_wheel_no_current_slew_{false};
+  bool experimental_wheel_eso_use_command_{false};
   wheel::Ladrc independent_ladrc_left_{};
   wheel::Ladrc independent_ladrc_right_{};
   wheel::Pid independent_pid_left_{};

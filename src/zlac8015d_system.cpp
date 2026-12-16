@@ -124,6 +124,7 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
     experimental_wheel_continuous_ = false;
     experimental_wheel_pid_ = false;
     experimental_wheel_no_current_slew_ = false;
+    experimental_wheel_eso_use_command_ = false;
     std::string mode =
       get_string_parameter(info_, "control_mode", "velocity");
     // Allows selection at ros2 launch without modifying the bringup URDF.
@@ -185,6 +186,20 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
         experimental_wheel_no_current_slew_ = true;
       } else if (!value.empty() && value != "0") {
         throw std::runtime_error("ZLAC_WHEEL_NO_CURRENT_SLEW must be 0 or 1");
+      }
+    }
+    // Preserve the established mode name for the recorder. This explicit
+    // option selects the independent LADRC observer input only.
+    if (const char * source = std::getenv("ZLAC_WHEEL_ESO_USE_COMMAND")) {
+      const std::string value(source);
+      if (value == "1") {
+        if (!experimental_wheel_continuous_ || experimental_wheel_pid_) {
+          throw std::runtime_error(
+            "ZLAC_WHEEL_ESO_USE_COMMAND=1 requires independent wheel LADRC");
+        }
+        experimental_wheel_eso_use_command_ = true;
+      } else if (!value.empty() && value != "0") {
+        throw std::runtime_error("ZLAC_WHEEL_ESO_USE_COMMAND must be 0 or 1");
       }
     }
     pid_kp_ = get_double_parameter(info_, "pid_kp", 0.7);
@@ -407,7 +422,9 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
       "PID Kp=%.4f Ki=%.4f Kd=%.4f tau=%.4f s; "
       "feedback timeout=%.1f ms, Imax=%.2f A, configured dI/dt=%.2f A/s, "
       "wheel overspeed threshold=2.0 m/s latched.",
-      experimental_wheel_pid_ ? "wheel PID" : "wheel LADRC(TPDO1 measured current)",
+      experimental_wheel_pid_ ? "wheel PID" :
+      (experimental_wheel_eso_use_command_ ? "wheel LADRC(previous commanded current)" :
+       "wheel LADRC(TPDO1 measured current)"),
       left_ladrc_.b0, right_ladrc_.b0,
       controller_bandwidth_, observer_bandwidth_,
       pid_kp_, pid_ki_, pid_kd_, pid_derivative_filter_tau_s_,
@@ -418,6 +435,12 @@ hardware_interface::CallbackReturn Zlac8015dSystemHardware::on_init(
       "WHEEL_CURRENT_SLEW_EXPERIMENT_20261216_R1: software current slew=%s; "
       "amplitude limit, overspeed latch, and feedback watchdog unchanged.",
       experimental_wheel_no_current_slew_ ? "DISABLED" : "ENABLED");
+    RCLCPP_WARN(
+      rclcpp::get_logger("Zlac8015dSystemHardware"),
+      "WHEEL_COMMAND_ESO_EXPERIMENT_20261216_R1: ESO input=%s; "
+      "actual-current feedback logging and watchdog retained.",
+      experimental_wheel_pid_ ? "NOT_APPLICABLE" :
+      (experimental_wheel_eso_use_command_ ? "PREVIOUS_COMMAND" : "MEASURED_CURRENT"));
   }
   if (experimental_pid_no_breakaway_) {
     RCLCPP_WARN(
@@ -877,6 +900,10 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
   //
   // Observer columns in PID mode are diagnostics, not LESO estimates.
   // ==========================================================
+  // These values represent the input actually used in this write cycle,
+  // not the newly computed command. NaN means no independent ESO update.
+  double wheel_eso_input_l = std::numeric_limits<double>::quiet_NaN();
+  double wheel_eso_input_r = std::numeric_limits<double>::quiet_NaN();
   auto log_ladrc_runtime =
     [&](const double cmd_current_l,
         const double cmd_current_r)
@@ -941,6 +968,9 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
           }
           if (experimental_wheel_continuous_) {
             csv_log << ",wheel_current_slew_enabled";
+            if (!experimental_wheel_pid_) {
+              csv_log << ",wheel_eso_uses_command";
+            }
           }
           csv_log << '\n';
 
@@ -1008,10 +1038,17 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
           csv_log << "," << static_cast<int>(no_breakaway_overspeed_latched_);
         }
         if (experimental_actual_current_) {
-          csv_log << "," << hw_efforts_[0] << "," << hw_efforts_[1];
+          if (experimental_wheel_continuous_) {
+            csv_log << "," << wheel_eso_input_l << "," << wheel_eso_input_r;
+          } else {
+            csv_log << "," << hw_efforts_[0] << "," << hw_efforts_[1];
+          }
         }
         if (experimental_wheel_continuous_) {
           csv_log << "," << static_cast<int>(!experimental_wheel_no_current_slew_);
+          if (!experimental_wheel_pid_) {
+            csv_log << "," << static_cast<int>(experimental_wheel_eso_use_command_);
+          }
         }
         csv_log << '\n';
 
@@ -1054,8 +1091,8 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
   }
 
   // Both continuous-control experiments use the same freshness guard:
-  // TPDO1 measured current is the LADRC-ESO input, and is monitored for
-  // the PID comparison as well so the shutdown conditions remain equal.
+  // TPDO1 measured current remains monitored for all independent-wheel
+  // experiments, including commanded-current ESO, for equal shutdown conditions.
   // Reuse feedback_timeout_s_ (30 ms in the URDF).
   if (experimental_actual_current_ || experimental_pid_no_breakaway_ ||
       experimental_wheel_continuous_) {
@@ -1356,11 +1393,17 @@ hardware_interface::return_type Zlac8015dSystemHardware::write(
         right_pid_.filtered_velocity_derivative =
           independent_pid_right_.filtered_derivative;
       } else {
+        // previous command is captured before computing or sending this cycle's
+        // new output, avoiding an algebraic loop and preserving causal timing.
+        wheel_eso_input_l = wheel::select_eso_current(
+          hw_efforts_[0], current_l_measured, experimental_wheel_eso_use_command_);
+        wheel_eso_input_r = wheel::select_eso_current(
+          hw_efforts_[1], current_r_measured, experimental_wheel_eso_use_command_);
         raw_l = independent_ladrc_left_.step(
-          control_ref_l, hw_velocities_[0], hw_efforts_[0], dt,
+          control_ref_l, hw_velocities_[0], wheel_eso_input_l, dt,
           left_ladrc_.b0, controller_bandwidth_, observer_bandwidth_);
         raw_r = independent_ladrc_right_.step(
-          control_ref_r, hw_velocities_[1], hw_efforts_[1], dt,
+          control_ref_r, hw_velocities_[1], wheel_eso_input_r, dt,
           right_ladrc_.b0, controller_bandwidth_, observer_bandwidth_);
         left_ladrc_.z1 = independent_ladrc_left_.z1;
         right_ladrc_.z1 = independent_ladrc_right_.z1;

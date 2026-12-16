@@ -8,6 +8,7 @@
 using zlac8015d_hardware::wheel::Ladrc;
 using zlac8015d_hardware::wheel::Pid;
 using zlac8015d_hardware::wheel::limit_current;
+using zlac8015d_hardware::wheel::select_eso_current;
 
 int main()
 {
@@ -32,6 +33,22 @@ int main()
     assert(limit_current(-100.0, 0.0, imax, 20.0, dt, true) == -imax);
     assert(limit_current(0.0, 8.0, imax, 20.0, dt, true) == 0.0);
     assert(limit_current(-8.0, 8.0, imax, 20.0, dt, true) == -imax);
+  }
+
+  {
+    // Verify the selected known input really changes the observer update.
+    assert(select_eso_current(0.3, 1.2, false) == 0.3);
+    assert(select_eso_current(0.3, 1.2, true) == 1.2);
+    Ladrc measured;
+    Ladrc commanded;
+    measured.step(0.0, 0.0, select_eso_current(0.3, 1.2, false), dt, b0, wc, wo);
+    commanded.step(0.0, 0.0, select_eso_current(0.3, 1.2, true), dt, b0, wc, wo);
+    assert(std::abs(measured.z1 - dt * b0 * 0.3) < 1e-12);
+    assert(std::abs(commanded.z1 - dt * b0 * 1.2) < 1e-12);
+    assert(measured.z2 == 0.0 && commanded.z2 == 0.0);
+    assert(select_eso_current(0.0, -1.2, true) == -1.2);
+    // First cycle uses zero previous command.
+    assert(select_eso_current(0.3, 0.0, true) == 0.0);
   }
 
   {

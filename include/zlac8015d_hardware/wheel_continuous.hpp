@@ -30,6 +30,14 @@ inline double limit_current(
   return std::clamp(std::clamp(bounded, previous - di, previous + di), -imax, imax);
 }
 
+// Select the known plant input without changing the observer equations.
+// previous_command is the previous amplitude-limited software command.
+inline double select_eso_current(
+  const double measured, const double previous_command, const bool use_command)
+{
+  return use_command ? previous_command : measured;
+}
+
 struct Ladrc
 {
   double z1{0.0};  // Estimated wheel angular velocity [rad/s].
@@ -45,7 +53,7 @@ struct Ladrc
 
   double step(
     const double reference_rad_s, const double measured_rad_s,
-    const double measured_current_a, const double dt,
+    const double eso_input_current_a, const double dt,
     const double b0, const double wc, const double wo)
   {
     if (!initialized) {
@@ -53,9 +61,9 @@ struct Ladrc
       z2 = 0.0;
       initialized = true;
     }
-    // First-order LESO with measured TPDO1 current as plant input.
+    // First-order LESO with the caller-selected known plant input.
     const double observer_error = measured_rad_s - z1;
-    const double z1_dot = z2 + b0 * measured_current_a +
+    const double z1_dot = z2 + b0 * eso_input_current_a +
       2.0 * wo * observer_error;
     const double z2_dot = wo * wo * observer_error;
     z1 += dt * z1_dot;
