@@ -48,10 +48,12 @@ endif()
 
 # Separate, simulated current loop. Never link the CAN plugin into this library.
 find_package(controller_interface REQUIRED)
+find_package(Threads REQUIRED)
 add_library(path_dry_plugins SHARED src/path_dry_plugins.cpp)
 target_include_directories(path_dry_plugins PRIVATE include)
 target_compile_features(path_dry_plugins PUBLIC cxx_std_17)
 ament_target_dependencies(path_dry_plugins rclcpp hardware_interface controller_interface pluginlib)
+target_link_libraries(path_dry_plugins Threads::Threads)
 pluginlib_export_plugin_description_file(hardware_interface path_dry_system.xml)
 pluginlib_export_plugin_description_file(controller_interface path_dry_controller.xml)
 install(TARGETS path_dry_plugins DESTINATION lib)

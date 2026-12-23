@@ -15,3 +15,11 @@
 g++ -std=c++17 -Wall -Wextra -Werror -Iinclude tests/test_path_dry.cpp -o /tmp/test_path_dry
 /tmp/test_path_dry
 ```
+
+## 模擬制御の独立記録
+
+path_ladrc の dry_monitor.py --capture から起動した場合に、専用の子プロセスへ PATH_DRY_CAPTURE_DIR を設定する。既存ディレクトリは上書きしない。実機プラグインには作用しない。
+
+模擬システムの read() で、積分直後の Plant、ROS時刻、単調時刻を事前確保した配列にコピーする。容量は終了通知を含め4096行。完了または異常の通知を一度記録した後、別スレッドが cycles.partial を書き出し、完了時に cycles.csv に改名する。制御中のファイル出力はない。強制終了・容量超過・保存失敗で最終CSVが残らないときは照合不能とする。実時間保証は行わない。
+
+単体検証は path_ladrc の verify_capture.py を使用する。C++側全周期ログと、メッセージ欠番を模したログを比較し、元ログの欠損も検出する。

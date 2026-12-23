@@ -1,5 +1,6 @@
 // Independent Humble plugins. No inheritance from or calls into the CAN system.
-#include "zlac8015d_hardware/path_dry.hpp"
+#include "zlac8015d_hardware/path_dry_capture.hpp"
+#include <cstdlib>
 #include "hardware_interface/system_interface.hpp"
 #include "controller_interface/controller_interface.hpp"
 #include "pluginlib/class_list_macros.hpp"
@@ -16,6 +17,7 @@ constexpr const char * states[]={"position","velocity","sim_applied_a","dry_ack"
   "dry_phase","dry_direction","sim_requested_a","dry_time"};
 class DrySystem final : public hi::SystemInterface {
   Plant plant;
+  Capture capture;
   Request input;
   Pair sequence{};
   double phase=0,direction=0;
@@ -41,6 +43,9 @@ public:
       for(auto *key:states)
         if(std::none_of(j->state_interfaces.begin(),j->state_interfaces.end(),
            [key](const auto & f){return f.name==key;})) return CB::ERROR;
+    }
+    if(const char *dir=std::getenv("PATH_DRY_CAPTURE_DIR")){
+      if(!capture.start(dir,static_cast<int>(direction))) return CB::ERROR;
     }
     return CB::SUCCESS;
   }
@@ -69,8 +74,11 @@ public:
   CB on_deactivate(const Lifecycle &) override {
     plant.stop(); phase=plant.phase; return CB::SUCCESS;
   }
-  hi::return_type read(const rclcpp::Time &,const rclcpp::Duration & dt) override {
-    plant.read(dt.seconds()); phase=plant.phase; return hi::return_type::OK;
+  hi::return_type read(const rclcpp::Time &stamp,const rclcpp::Duration & dt) override {
+    plant.read(dt.seconds());
+    phase=plant.phase;
+    capture.record(plant,stamp.nanoseconds());
+    return hi::return_type::OK;
   }
   hi::return_type write(const rclcpp::Time &,const rclcpp::Duration & dt) override {
     if(sequence[0]!=sequence[1]) plant.stop();
