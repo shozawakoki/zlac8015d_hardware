@@ -1,0 +1,4 @@
+<library path="path_dry_plugins">
+  <class name="zlac8015d_hardware/PathDrySystem" type="path_dry::DrySystem"
+         base_class_type="hardware_interface::SystemInterface"/>
+</library>
